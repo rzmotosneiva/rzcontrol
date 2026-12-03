@@ -56,7 +56,7 @@ html,body{margin:0; padding:0; background:var(--bg,#FAF6EC);}
 body{background:var(--bg); color:var(--text); font-family:'Work Sans',system-ui,sans-serif; padding-inline:0;}
 h1,h2,h3{font-family:'Oswald',system-ui,sans-serif; text-transform:uppercase; letter-spacing:.02em; text-wrap:balance; margin:0;}
 button{font-family:inherit;}
-#app{display:flex; flex-direction:column; min-height:100%;}
+#app{display:flex; flex-direction:column; min-height:100vh; min-height:100dvh;}
 
 .topbar{
   position:sticky; top:env(safe-area-inset-top,0px); z-index:20;
@@ -247,6 +247,17 @@ table.libro tr.dia.nopago{background:color-mix(in srgb, var(--danger) 6%, transp
 .mini-grid .k{font-size:11.5px; color:var(--text-muted); text-transform:uppercase; letter-spacing:.03em;}
 .mini-grid .v{font-family:'Oswald',sans-serif; font-size:19px; margin-top:2px;}
 .mini-grid .v.pos{color:var(--success);} .mini-grid .v.neg{color:var(--danger);}
+.tope-bar{height:8px; background:var(--surface-2); border-radius:6px; overflow:hidden; margin-top:12px;}
+.tope-bar > div{height:100%; background:var(--success); border-radius:6px;}
+.tope-txt{font-size:13px; margin-top:6px; line-height:1.45;}
+.switch-row{display:flex; align-items:center; gap:10px; margin-top:10px; font-size:14px; cursor:pointer;}
+.switch-row input{width:22px; height:22px; accent-color:var(--success);}
+.aviso-box{border:1px solid var(--border); border-radius:var(--radius); padding:12px; margin-bottom:14px; background:var(--surface);}
+.aviso-box.pagos{border-left:4px solid var(--danger);}
+.aviso-box.aceite{border-left:4px solid var(--warning);}
+.aviso-h{font-weight:700; font-size:14px; margin-bottom:8px;}
+.aviso-ok{color:var(--success); font-size:13.5px;}
+.pill.muted{background:var(--surface-2); color:var(--text-muted);}
 .lc-total{display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; background:var(--surface-2); border-radius:var(--radius); padding:10px 12px; font-weight:600; font-size:13.5px;}
 table.libro{border-collapse:collapse; width:100%; min-width:520px; font-size:13.5px;}
 table.libro th{position:sticky; top:0; background:var(--surface-2); color:var(--text-muted); font-weight:600; font-size:11.5px; text-transform:uppercase; letter-spacing:.03em; text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); white-space:nowrap;}
@@ -434,7 +445,9 @@ table.libro tr.sel td{background:var(--accent-soft);}
   // devolvérselo al arrendatario al terminar la renta. No es ingreso del negocio
   // mientras esté en custodia; solo lo que se retenga al liquidar entra como ingreso.
   var DEPOSITO_DIARIO = 5000;
-  // Días festivos: la renta vale TARIFA_FESTIVO. De eso ADMIN_FESTIVO es para
+  // Días festivos: son un día NORMAL (decisión dic 2026). Solo se muestran con una F en el calendario.
+  // (TARIFA_FESTIVO / ADMIN_FESTIVO quedan solo por los pagos viejos.)
+  // Antes: la renta valía TARIFA_FESTIVO. De eso ADMIN_FESTIVO era para
   // el administrador y el resto para RZ. Ese día NO se aparta depósito.
   var TARIFA_FESTIVO = 13000;
   var ADMIN_FESTIVO = 3000;
@@ -500,7 +513,23 @@ table.libro tr.sel td{background:var(--accent-soft);}
     }, function(err){ console.error('config/festivos', err); });
     unsubs.push(un);
   }
-  function tarifaDelDia(moto, f){ return esFestivo(f) ? TARIFA_FESTIVO : (Number(moto.tarifaDiaria)||0); }
+  // TOPE DEL DEPÓSITO: cuando el depósito de una moto llega a DEPOSITO_TOPE,
+  // la app deja de apartar los $5.000 diarios y la renta baja en esa misma
+  // cantidad (ej.: $30.000 → $25.000). También se puede pausar a mano con el
+  // interruptor de cada moto (moto.depositoPausado). Al liquidar el depósito
+  // (moto disponible) vuelve a empezar desde $0 y la renta vuelve a la normal.
+  var DEPOSITO_TOPE = 250000;
+  function depositoDelDia(moto, f){
+    if(moto.depositoPausado) return 0;
+    var falta = DEPOSITO_TOPE - depositoMoto(moto.id).total;
+    return Math.max(0, Math.min(DEPOSITO_DIARIO, falta));
+  }
+  function depositoCompleto(moto){ return depositoMoto(moto.id).total >= DEPOSITO_TOPE; }
+  function tarifaDelDia(moto, f){
+    var base = Number(moto.tarifaDiaria)||0;
+    if(base<=0) return 0;
+    return Math.max(0, base - DEPOSITO_DIARIO + depositoDelDia(moto, f));
+  }
   var state = { motos: [], movimientos: [], mantenimientos: [], alertas: [], supervision: [], tab: 'resumen', motoFilter: 'todas', viewMonth: null, nominaConfig: { ultimoReinicio: 0 }, recurrentes: [] };
   var unsubs = [];
 
@@ -509,7 +538,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
   // y ADMIN_DIARIO va como tipo "nomina" (no se cuenta en la suma general,
   // se acumula aparte para pagos de nómina/administración).
   function registrarPagoRenta(moto, fecha, notaExtra, onDone, yaConfirmado){
-    var festivo = esFestivo(fecha);
+    var festivo = false; // los festivos ya no tienen tarifa especial
     var total = tarifaDelDia(moto, fecha);
     if(total<=0){
       showToast('La moto '+moto.placa+' no tiene tarifa diaria. Edítala y escribe la tarifa antes de registrar la renta.', true);
@@ -527,14 +556,14 @@ table.libro tr.sel td{background:var(--accent-soft);}
     }
     // Las motos de otros propietarios no aportan a la nómina de RZ.
     var admin = cuentaDeMoto(moto) ? 0 : Math.min(festivo ? ADMIN_FESTIVO : ADMIN_DIARIO, total);
-    var deposito = festivo ? 0 : Math.min(DEPOSITO_DIARIO, total - admin);
+    var deposito = festivo ? 0 : Math.min(depositoDelDia(moto, fecha), total - admin);
     var general = total - admin - deposito;
     var base = { motoId: moto.id, motoPlaca: moto.placa, fecha: fecha, createdAt: Date.now(), cuenta: cuentaDeMoto(moto) };
     var batch = db.batch();
     var refGeneral = db.collection(negocioPath('movimientos')).doc();
     // Número de renta: une las 3 partes (renta, nómina, depósito) del mismo pago.
     base.rentaId = refGeneral.id; base.registradoPor = rolActual();
-    batch.set(refGeneral, Object.assign({}, base, { tipo: 'ingreso', monto: general, categoria: 'Renta', festivo: festivo,
+    batch.set(refGeneral, Object.assign({}, base, { tipo: 'ingreso', monto: general, categoria: 'Renta', festivo: festivo, sinDeposito: (!festivo && deposito===0),
       nota: festivo ? ('Festivo: '+nombreFestivo(fecha)+(notaExtra?' · '+notaExtra:'')) : (notaExtra || '') }));
     if(admin > 0){
       var refAdmin = db.collection(negocioPath('movimientos')).doc();
@@ -706,7 +735,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
     return state.movimientos.filter(function(mv){
       if(mv.motoId!==m.id || mv.tipo!=='ingreso' || mv.categoria!=='Renta') return false;
       if(mv.fecha < m.fechaInicioRenta || Number(mv.createdAt||0) <= corte) return false;
-      if(mv.festivo) return false;
+      if(mv.festivo || mv.sinDeposito) return false;
       return !state.movimientos.some(function(d){ return d.tipo==='deposito' && d.motoId===m.id && d.createdAt===mv.createdAt; });
     });
   }
@@ -1211,7 +1240,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
       else if(puedeMarcar && iso>=today){ cls += ' blank clickable'; clickAttr = ' data-cal-dia="'+iso+'"'; }
       else if(iso>today) cls += ' blank';
       if(iso===today) cls += ' today';
-      if(esFestivo(iso)){ cls += ' fest'; if(!clickAttr && iso<=today) { cls += ' clickable'; clickAttr = ' data-cal-dia="'+iso+'"'; } }
+      if(esFestivo(iso)) cls += ' fest';
       html += '<div class="'+cls+'"'+clickAttr+'>'+d+'</div>';
     }
     html += '</div>';
@@ -1219,7 +1248,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
       + '<span><span class="cal-dot paid"></span>Pagado (toca para ver el detalle)</span>'
       + (evaluaMora ? '<span><span class="cal-dot miss"></span>Sin pago (toca para registrar pago o descanso)</span>' : '')
       + '<span><span class="cal-dot rest"></span>Descanso del conductor</span>'
-      + '<span><span class="cal-dot fest"></span>Festivo ('+fmtMoney(TARIFA_FESTIVO)+', sin depósito)</span>'
+      + '<span><span class="cal-dot fest"></span>F = festivo (se cobra normal)</span>'
       + '<span><span class="cal-dot blank"></span>Sin registro</span>'
       + '</div>';
     if(!evaluaMora){
@@ -1385,8 +1414,8 @@ table.libro tr.sel td{background:var(--accent-soft);}
       + statRow('Ganancia desde el principio', fmtMoney(hist.neto), hist.neto>=0?'pos':'neg')
       + '</div>';
 
-    // Lo que necesita atención (solo aparece si hay algo)
-    var aten = [];
+    // Avisos separados: pagos / aceite y vencimientos / otros
+    var aten = [], mantA = [], avisos = [];
     if(state.viewMonth===currentMonth){
       motosRZ.forEach(function(m){
         if(m.estado!=='rentada' || !m.fechaInicioRenta) return;
@@ -1402,18 +1431,25 @@ table.libro tr.sel td{background:var(--accent-soft);}
         + '<span class="pill '+(vencidos?'bad':'warn')+'">Pendiente</span></div>');
     }
     state.mantenimientos.forEach(function(mt){
-      if(!mt.proximoVencimiento || cuentaDeMant(mt)!=='') return;
+      if(!mt.proximoVencimiento || cuentaDeMant(mt)!=='' || mt.tipo==='Cambio de aceite') return;
       var d = daysUntil(mt.proximoVencimiento);
       if(d===null || d>15) return;
-      aten.push('<div class="row-card tap" data-open-mant="'+mt.id+'"><div class="main"><div class="title">'+escapeHtml(mt.motoPlaca||'Moto')+' · '+escapeHtml(mt.tipo||'Mantenimiento')+'</div><div class="meta">Vence '+fmtDate(mt.proximoVencimiento)+'</div></div><span class="pill '+(d<0?'bad':'warn')+'">'+(d<0?'Vencido':(d+' d'))+'</span></div>');
+      mantA.push('<div class="row-card tap" data-open-mant="'+mt.id+'"><div class="main"><div class="title">'+escapeHtml(mt.motoPlaca||'Moto')+' · '+escapeHtml(mt.tipo||'Mantenimiento')+'</div><div class="meta">Vence '+fmtDate(mt.proximoVencimiento)+'</div></div><span class="pill '+(d<0?'bad':'warn')+'">'+(d<0?'Vencido':(d+' d'))+'</span></div>');
+    });
+    motosRZ.forEach(function(m){
+      if(m.estado!=='rentada') return;
+      var e = estadoAceite(m);
+      if(e.nivel!=='ok') mantA.unshift(aceiteCard(m));
     });
     if(isOwnerView){
       var ur2 = ultimoRespaldo(), diasR = ur2 ? Math.floor((Date.now()-ur2)/86400000) : null;
-      if(diasR===null || diasR>=7) aten.push('<div class="row-card tap" id="goRespaldo"><div class="main"><div class="title">'+(diasR===null?'Haz tu primer respaldo de datos':'Último respaldo hace '+diasR+' días')+'</div><div class="meta">Toca para descargar la copia completa y guárdala en iCloud o Drive</div></div><span class="pill warn">Respaldo</span></div>');
+      if(diasR===null || diasR>=7) avisos.push('<div class="row-card tap" id="goRespaldo"><div class="main"><div class="title">'+(diasR===null?'Haz tu primer respaldo de datos':'Último respaldo hace '+diasR+' días')+'</div><div class="meta">Toca para descargar la copia completa y guárdala en iCloud o Drive</div></div><span class="pill warn">Respaldo</span></div>');
     }
-    if(aten.length){
-      html += '<div class="section-title">Necesita atención</div><div class="list">'+aten.join('')+'</div>';
-    }
+    html += '<div class="aviso-box pagos"><div class="aviso-h">Pagos pendientes o atrasados</div>'
+      + (aten.length ? '<div class="list">'+aten.join('')+'</div>' : '<div class="aviso-ok">Todo al día ✓</div>') + '</div>';
+    html += '<div class="aviso-box aceite"><div class="aviso-h">Cambio de aceite y vencimientos</div>'
+      + (mantA.length ? '<div class="list">'+mantA.join('')+'</div>' : '<div class="aviso-ok">Todas las motos al día ✓</div>') + '</div>';
+    if(avisos.length) html += '<div class="list" style="margin-bottom:14px;">'+avisos.join('')+'</div>';
 
     // Cada moto: una tabla sencilla
     html += '<div class="section-title">Cada moto en '+nombreMes+'</div>';
@@ -1526,7 +1562,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
     return items.concat(dias).sort(function(a,b){ return (a.fecha||'').localeCompare(b.fecha||'') || ((a.createdAt||0)-(b.createdAt||0)); });
   }
   function diaPill(it){
-    return it.tipoDia==='descanso' ? '<span class="pill dia-rest">Descanso</span>' : '<span class="pill bad">No pagó</span>';
+    return it.tipoDia==='descanso' ? '<span class="pill dia-rest">Descanso</span>' : it.tipoDia==='festivo' ? '<span class="pill fest">Festivo</span>' : '<span class="pill bad">No pagó</span>';
   }
 
   // ---------- HISTORIAL DE GASTOS ----------
@@ -1657,7 +1693,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
     var lineas = [['Fecha','Moto','Concepto','Detalle','Entró','Salió','Saldo'].join(';')];
     var _s = 0;
     libroConDias(r.items, libroDias(cuenta, periodo, motoFiltro)).forEach(function(it){
-      if(it.kind==='dia'){ lineas.push([it.fecha, it.placa, it.tipoDia==='descanso'?'Día de descanso':'Día sin pago', '', '', '', _s].map(q).join(';')); return; }
+      if(it.kind==='dia'){ lineas.push([it.fecha, it.placa, it.tipoDia==='descanso'?'Día de descanso':it.tipoDia==='festivo'?'Festivo (no se cobra)':'Día sin pago', '', '', '', _s].map(q).join(';')); return; }
       _s = it.saldo; lineas.push([it.fecha, it.placa, it.concepto, it.detalle, it.ingreso||'', it.gasto||'', it.saldo].map(q).join(';'));
     });
     lineas.push(['','','TOTAL','',r.ingresos,r.gastos,r.neto].map(q).join(';'));
@@ -1727,7 +1763,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
 
     // Libro detallado
     var _d = libroDias(cuenta, periodo, motoFiltro);
-    var _nd = _d.filter(function(x){return x.tipoDia==='descanso';}).length, _np = _d.length-_nd;
+    var _nd = _d.filter(function(x){return x.tipoDia==='descanso';}).length, _np = _d.filter(function(x){return x.tipoDia==='nopago';}).length;
     html += '<div class="section-title"><span>Libro de movimientos ('+r.items.length+')'+(_nd?(' · '+_nd+' descanso'+(_nd>1?'s':'')):'')+(_np?(' · <span style="color:var(--danger)">'+_np+' sin pago</span>'):'')+'</span><button class="pill muted" id="libroCSV" style="cursor:pointer;border:none;">Descargar para Excel</button></div>';
     if(!r.items.length && !_d.length){
       html += '<div class="empty"><b>No hay movimientos</b>en '+escapeHtml(periodoTexto(periodo))+'. Registra uno con el botón +.</div>';
@@ -1735,7 +1771,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
       var dias = libroDias(cuenta, periodo, motoFiltro);
       var todos = libroConDias(r.items, dias);
       html += '<div class="libro-cards">' + todos.slice().reverse().map(function(it){
-            if(it.kind==='dia') return '<div class="lc dia '+it.tipoDia+'" data-dia-moto="'+it.motoId+'|'+it.fecha+'"><div class="main"><div class="t">'+(it.tipoDia==='descanso'?'Día de descanso':'Día sin pago')+'</div><div class="m">'+fmtDate(it.fecha)+' · '+escapeHtml(it.placa)+'</div></div>'+diaPill(it)+'</div>';
+            if(it.kind==='dia') return '<div class="lc dia '+it.tipoDia+'" data-dia-moto="'+it.motoId+'|'+it.fecha+'"><div class="main"><div class="t">'+(it.tipoDia==='descanso'?'Día de descanso':it.tipoDia==='festivo'?'Festivo (no se cobra)':'Día sin pago')+'</div><div class="m">'+fmtDate(it.fecha)+' · '+escapeHtml(it.placa)+'</div></div>'+diaPill(it)+'</div>';
             var esG = !!it.gasto;
             return '<div class="lc" data-ficha="'+it.kind+':'+it.id+'"><div class="main"><div class="t">'+escapeHtml(it.concepto)+'</div>'
               + '<div class="m">'+fmtDate(it.fecha)+(it.placa?(' · '+escapeHtml(it.placa)):'')+(it.foto?' · 📎 recibo':'')+'</div>'
@@ -1806,7 +1842,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
           + '<div class="title">'+escapeHtml(m.placa||'Sin placa')+(m.marca?(' · '+escapeHtml(m.marca)+(m.modelo?' '+escapeHtml(m.modelo):'')):'')+'</div>'
           + '<div class="meta">'+(m.tarifaDiaria?fmtMoney(m.tarifaDiaria)+'/día · ':'')+(m.kilometraje?Number(m.kilometraje).toLocaleString('es-CO')+' km':'sin km registrado')+'</div>'
           + '<div class="meta2">'+(st.compra?('Compra '+fmtMoney(st.compra)+' · '):'')+'Balance <span style="color:'+(st.balance>=0?'var(--success)':'var(--danger)')+'">'+fmtMoney(st.balance)+'</span>'+(st.recuperado!==null?(' · '+st.recuperado+'% recuperado'):'')+'</div>'
-          + (function(){ var dp = depositoMoto(m.id); return (dp.total>0 || m.estado==='rentada') ? '<div class="meta2">Depósito acumulado: <b style="color:var(--accent-strong)">'+fmtMoney(dp.total)+'</b> ('+dp.dias+' día'+(dp.dias===1?'':'s')+' pagado'+(dp.dias===1?'':'s')+')</div>' : ''; })()
+          + (function(){ var dp = depositoMoto(m.id); return (dp.total>0 || m.estado==='rentada') ? '<div class="meta2">Depósito acumulado: <b style="color:var(--accent-strong)">'+fmtMoney(dp.total)+'</b> ('+dp.dias+' día'+(dp.dias===1?'':'s')+' pagado'+(dp.dias===1?'':'s')+')'+(dp.total>=DEPOSITO_TOPE?' · <b style="color:var(--success)">completo, renta '+fmtMoney(tarifaDelDia(m, todayISO()))+'</b>':(m.depositoPausado?' · <b>pausado</b>':''))+'</div>' : ''; })()
           + '</div>'
           + (missed.length>0 ? '<span class="pill bad">'+missed.length+' sin pago</span>' : '')
           + estadoPill(m.estado)
@@ -1817,12 +1853,99 @@ table.libro tr.sel td{background:var(--accent-soft);}
     return html;
   }
 
+  // ---------- CAMBIO DE ACEITE (por fecha Y por kilómetros) ----------
+  // El último registro "Cambio de aceite" de cada moto dice cuándo toca el
+  // próximo: a una fecha (proximoVencimiento) o a unos km (proximoKm), lo que
+  // llegue primero. Los km actuales de la moto están en moto.kilometraje.
+  var ACEITE_KM = 2000, ACEITE_DIAS = 30;
+  function ultimoAceite(motoId){
+    return state.mantenimientos.filter(function(mt){ return mt.motoId===motoId && mt.tipo==='Cambio de aceite'; })
+      .sort(function(a,b){ return (b.fecha||'').localeCompare(a.fecha||'') || (Number(b.createdAt||0)-Number(a.createdAt||0)); })[0] || null;
+  }
+  function estadoAceite(m){
+    var u = ultimoAceite(m.id);
+    var kmAct = Number(m.kilometraje)||0;
+    if(!u) return { nivel:'sin', txt:'Sin cambio de aceite registrado', pill:'Registrar', ult:null, kmAct:kmAct };
+    var proxKm = Number(u.proximoKm)||0;
+    var kmFalta = proxKm ? proxKm - kmAct : null;
+    var dias = daysUntil(u.proximoVencimiento);
+    var venc = (kmFalta!==null && kmFalta<=0) || (dias!==null && dias<0);
+    var pronto = !venc && ((kmFalta!==null && kmFalta<=300) || (dias!==null && dias<=5));
+    var partes = [];
+    if(kmFalta!==null) partes.push(kmFalta<=0 ? ('pasado por '+fmtKm(-kmFalta)) : ('faltan '+fmtKm(kmFalta)));
+    if(dias!==null) partes.push(dias<0 ? ('venció hace '+(-dias)+' día'+(dias===-1?'':'s')) : dias===0 ? 'vence hoy' : ('faltan '+dias+' día'+(dias===1?'':'s')));
+    return { nivel: venc?'venc':pronto?'pronto':'ok', txt: partes.join(' · ') || 'Sin próximo cambio definido',
+      pill: venc?'Vencido':pronto?'Pronto':'Al día', ult:u, kmAct:kmAct, proxKm:proxKm, dias:dias };
+  }
+  function fmtKm(n){ return Math.round(Number(n)||0).toLocaleString('es-CO')+' km'; }
+  function aceiteCard(m){
+    var e = estadoAceite(m);
+    var cls = e.nivel==='venc'?'bad':e.nivel==='pronto'?'warn':e.nivel==='ok'?'ok':'muted';
+    return '<div class="row-card tap" data-aceite="'+m.id+'"><div class="main">'
+      + '<div class="title">'+escapeHtml(m.placa)+' · Cambio de aceite</div>'
+      + '<div class="meta">'+e.txt+'</div>'
+      + '<div class="meta">Km actual: '+(e.kmAct?fmtKm(e.kmAct):'sin registrar')
+      + (e.ult ? (' · Último: '+fmtDate(e.ult.fecha)+(e.ult.km?(' a '+fmtKm(e.ult.km)):'')+(e.proxKm?(' · Próximo: '+fmtKm(e.proxKm)):'')+(e.ult.proximoVencimiento?(' o '+fmtDate(e.ult.proximoVencimiento)):'')) : '')
+      + '</div></div><span class="pill '+cls+'">'+e.pill+'</span></div>';
+  }
+  // Hoja de cada moto: actualizar km o "reiniciar" con un cambio nuevo.
+  function openAceite(motoId){
+    var m = motoById(motoId); if(!m) return;
+    var e = estadoAceite(m), u = e.ult;
+    var intKm = (u && Number(u.intervaloKm)) || ACEITE_KM, intDias = (u && Number(u.intervaloDias)) || ACEITE_DIAS;
+    openSheet(
+      '<h2>'+escapeHtml(m.placa)+' · Cambio de aceite</h2>'
+      + '<div class="owner-only-note">'+e.txt+'</div>'
+      + '<div class="section-title" style="margin-top:6px;">1. Actualizar kilometraje</div>'
+      + '<div class="two-col"><div class="field"><label>Km que marca hoy</label><input id="acKmHoy" type="text" inputmode="numeric" placeholder="'+(e.kmAct||'0')+'" value=""></div>'
+      + '<div class="field" style="display:flex;align-items:flex-end;"><button class="btn ghost" id="acGuardarKm" style="width:100%;">Guardar km</button></div></div>'
+      + '<div class="section-title" style="margin-top:10px;">2. Ya se hizo el cambio de aceite</div>'
+      + '<div class="hint" style="margin-bottom:8px;">Al guardarlo, el contador vuelve a empezar desde esta fecha y estos km.</div>'
+      + '<div class="two-col"><div class="field"><label>Fecha del cambio</label><input type="date" id="acFecha" value="'+todayISO()+'"></div>'
+      + '<div class="field"><label>Km del cambio</label><input id="acKm" type="text" inputmode="numeric" value="'+(e.kmAct||'')+'"></div></div>'
+      + '<div class="two-col"><div class="field"><label>Próximo cambio cada (km)</label><input id="acIntKm" type="text" inputmode="numeric" value="'+intKm+'"></div>'
+      + '<div class="field"><label>o cada (días)</label><input id="acIntDias" type="text" inputmode="numeric" value="'+intDias+'"></div></div>'
+      + '<div class="field"><label>Costo (opcional, se anota como gasto)</label><input id="acCosto" type="text" inputmode="numeric" placeholder="0"></div>'
+      + '<div class="sheet-actions"><button class="btn ghost" id="cancelSheet">Cerrar</button><button class="btn primary" id="acReiniciar">Guardar cambio de aceite</button></div>',
+      function(sheet){
+        sheet.querySelector('#cancelSheet').addEventListener('click', closeSheet);
+        sheet.querySelector('#acGuardarKm').addEventListener('click', function(){
+          var km = parseMoney(sheet.querySelector('#acKmHoy').value);
+          if(!km){ showToast('Escribe los km que marca la moto.', true); return; }
+          if(e.kmAct && km < e.kmAct){ showToast('Los km no pueden ser menos que los anteriores ('+fmtKm(e.kmAct)+').', true); return; }
+          db.doc(negocioPath('motos')+'/'+m.id).update({ kilometraje: km, kmActualizado: Date.now() })
+            .then(function(){ showToast('Km de '+m.placa+' actualizados: '+fmtKm(km)+'.'); closeSheet(); }).catch(showSaveError);
+        });
+        sheet.querySelector('#acReiniciar').addEventListener('click', function(){
+          var fecha = sheet.querySelector('#acFecha').value || todayISO();
+          var km = parseMoney(sheet.querySelector('#acKm').value);
+          var ik = parseMoney(sheet.querySelector('#acIntKm').value) || ACEITE_KM;
+          var idias = parseMoney(sheet.querySelector('#acIntDias').value) || ACEITE_DIAS;
+          if(!km){ showToast('Escribe los km que marcaba la moto en el cambio.', true); return; }
+          var d = new Date(fecha+'T12:00:00Z'); d.setUTCDate(d.getUTCDate()+idias);
+          var data = { motoId:m.id, motoPlaca:m.placa, tipo:'Cambio de aceite', fecha:fecha, costo:parseMoney(sheet.querySelector('#acCosto').value),
+            km:km, proximoKm:km+ik, intervaloKm:ik, intervaloDias:idias, proximoVencimiento:d.toISOString().slice(0,10),
+            notas:'', fotoUrl:null, cuenta:cuentaDeMoto(m), createdAt:Date.now(), registradoPor:rolActual() };
+          var batch = db.batch();
+          batch.set(db.collection(negocioPath('mantenimientos')).doc(), data);
+          if(km > (Number(m.kilometraje)||0)) batch.update(db.doc(negocioPath('motos')+'/'+m.id), { kilometraje:km, kmActualizado:Date.now() });
+          batch.commit().then(function(){ showToast('Cambio de aceite guardado. Próximo: '+fmtKm(km+ik)+' o '+fmtDate(data.proximoVencimiento)+'.'); closeSheet(); }).catch(showSaveError);
+        });
+      });
+  }
+
   // ---------- MANTENIMIENTO ----------
   function renderMantenimiento(){
     var html = motoFilterStrip();
     var list = state.mantenimientos.slice().sort(function(a,b){return (b.fecha||'').localeCompare(a.fecha||'');});
     if(state.motoFilter!=='todas') list = list.filter(function(mt){return mt.motoId===state.motoFilter;});
 
+    var motosAc = state.motos.filter(function(m){ return state.motoFilter==='todas' || m.id===state.motoFilter; })
+      .sort(function(a,b){ var o={venc:0,pronto:1,sin:2,ok:3}; return o[estadoAceite(a).nivel]-o[estadoAceite(b).nivel]; });
+    if(motosAc.length){
+      html += '<div class="section-title">Cambio de aceite (por fecha y km)</div>'
+        + '<div class="list" style="margin-bottom:14px;">'+motosAc.map(aceiteCard).join('')+'</div>';
+    }
     html += '<div class="section-title">Historial de mantenimiento</div>';
     if(state.motos.length===0){
       html += '<div class="empty"><b>Primero registra una moto</b>Ve a la pestaña Motos para agregar tu inventario.</div>';
@@ -1837,7 +1960,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
           : ('Registro de mantenimiento — Moto '+mt.motoPlaca+': '+mt.tipo+' el '+fmtDate(mt.fecha)+(mt.costo?(' ('+fmtMoney(mt.costo)+')'):'')+'.');
         return '<div class="row-card tap" data-open-mant="'+mt.id+'"><div class="main">'
           + '<div class="title">'+escapeHtml(mt.motoPlaca)+' · '+escapeHtml(mt.tipo)+'</div>'
-          + '<div class="meta">'+fmtDate(mt.fecha)+(mt.costo?(' · '+fmtMoney(mt.costo)):'')+(mt.proximoVencimiento?(' · vence '+fmtDate(mt.proximoVencimiento)):'')+(mt.notas?(' · '+escapeHtml(mt.notas)):'')+'</div></div>'
+          + '<div class="meta">'+fmtDate(mt.fecha)+(mt.costo?(' · '+fmtMoney(mt.costo)):'')+(mt.km?(' · '+fmtKm(mt.km)):'')+(mt.proximoVencimiento?(' · vence '+fmtDate(mt.proximoVencimiento)):'')+(mt.proximoKm?(' o '+fmtKm(mt.proximoKm)):'')+(mt.notas?(' · '+escapeHtml(mt.notas)):'')+'</div></div>'
           + (mt.fotoUrl ? '<span class="photo-badge" title="Tiene foto de la factura"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2Z"/><circle cx="12" cy="13" r="4"/></svg></span>' : '')
           + pill + waBtn(msg)
           + '<button class="del" data-del-mant="'+mt.id+'" aria-label="Eliminar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V4h6v3m-8 0 1 13h10l1-13"/></svg></button>'
@@ -2305,6 +2428,16 @@ table.libro tr.sel td{background:var(--accent-soft);}
     html += '<div class="big-saldo"><div class="label">Depósito acumulado de esta moto</div>'
       + '<div class="value">'+fmtMoney(depTop.total)+'</div>'
       + '<div class="line"><span>'+depTop.dias+' día(s) pagado(s) × '+fmtMoney(DEPOSITO_DIARIO)+'</span>'+(m.arrendatarioNombre?('<span>Arrendatario: <b>'+escapeHtml(m.arrendatarioNombre)+'</b></span>'):'')+'</div>';
+    var pct = Math.min(100, Math.round(depTop.total*100/DEPOSITO_TOPE));
+    var completo = depTop.total >= DEPOSITO_TOPE;
+    var tarifaHoy = tarifaDelDia(m, todayISO());
+    html += '<div class="tope-bar"><div style="width:'+pct+'%"></div></div>'
+      + '<div class="tope-txt">'
+      + (completo ? '<b>Depósito completo</b> ('+fmtMoney(DEPOSITO_TOPE)+'). Ya no se aparta depósito: la renta ahora es <b>'+fmtMoney(tarifaHoy)+'</b>.'
+        : m.depositoPausado ? '<b>Cobro de depósito pausado.</b> La renta ahora es <b>'+fmtMoney(tarifaHoy)+'</b>.'
+        : 'Faltan <b>'+fmtMoney(DEPOSITO_TOPE-depTop.total)+'</b> para completar '+fmtMoney(DEPOSITO_TOPE)+' (unos '+Math.ceil((DEPOSITO_TOPE-depTop.total)/DEPOSITO_DIARIO)+(Math.ceil((DEPOSITO_TOPE-depTop.total)/DEPOSITO_DIARIO)===1?' día)':' días)')+'. Al completarlo la renta baja sola a '+fmtMoney(Math.max(0,(Number(m.tarifaDiaria)||0)-DEPOSITO_DIARIO))+'.')
+      + '</div>'
+      + (isOwnerView && !completo ? '<label class="switch-row"><input type="checkbox" id="swDeposito"'+(m.depositoPausado?'':' checked')+'><span>Cobrar depósito diario de '+fmtMoney(DEPOSITO_DIARIO)+'</span></label>' : '');
     var cuentaM = cuentaDeMoto(m);
     var mesM = libroItems(cuentaM, 'mes', m.id);
     var nomM = state.movimientos.filter(function(mv){ return mv.tipo==='nomina' && mv.motoId===m.id && monthKey(mv.fecha||'')===state.viewMonth; })
@@ -2316,7 +2449,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
       + '<div><div class="k">Gastos de '+nomMes+'</div><div class="v neg"><span class="ver-gastos"'+gastosAttr(cuentaM, 'mes', m.id)+'>'+fmtMoney(mesM.gastos)+'</span></div></div>'
       + '<div><div class="k">Pago administración</div><div class="v">'+(cuentaM ? '<span style="font-size:14px;font-family:inherit;color:var(--text-muted)">No aplica</span>' : fmtMoney(nomM))+'</div></div>'
       + '</div></div>';
-    html += '<div class="sheet-actions" style="margin-bottom:6px;"><button class="btn primary" id="quickRenta">+ Renta de hoy'+(esFestivo(todayISO())?(' · festivo '+fmtMoney(TARIFA_FESTIVO)):'')+'</button></div>';
+    html += '<div class="sheet-actions" style="margin-bottom:6px;"><button class="btn primary" id="quickRenta">+ Renta de hoy · '+fmtMoney(tarifaDelDia(m, todayISO()))+'</button></div>';
     html += '<div id="calWrap">'+renderMotoCalendar(motoId)+'</div>';
     html += '<div class="section-title" style="margin-top:18px;">Números de esta moto</div>';
     html += '<div class="stat-list">'
@@ -2371,6 +2504,15 @@ table.libro tr.sel td{background:var(--accent-soft);}
     openSheet(html, function(sheet){
       sheet.querySelector('#cancelSheet').addEventListener('click', closeSheet);
       sheet.querySelector('#editMotoBtn').addEventListener('click', function(){ openMotoForm(m); });
+      var sw = sheet.querySelector('#swDeposito');
+      if(sw) sw.addEventListener('change', function(){
+        var pausar = !sw.checked;
+        db.doc(negocioPath('motos')+'/'+m.id).update({ depositoPausado: pausar })
+          .then(function(){
+            showToast(pausar ? ('Depósito pausado: la renta de '+m.placa+' baja a '+fmtMoney(Math.max(0,(Number(m.tarifaDiaria)||0)-DEPOSITO_DIARIO))+'.') : ('Depósito activo otra vez: la renta de '+m.placa+' vuelve a '+fmtMoney(Number(m.tarifaDiaria)||0)+'.'));
+            setTimeout(function(){ openMotoDetail(m.id, true); }, 350);
+          }).catch(showSaveError);
+      });
       sheet.querySelectorAll('[data-ver-gastos]').forEach(function(el){
         el.addEventListener('click', function(e){ e.stopPropagation(); openGastos(el.getAttribute('data-g-cuenta'), el.getAttribute('data-g-periodo'), el.getAttribute('data-g-moto')); });
       });
@@ -2382,7 +2524,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
         render(); window.scrollTo(0,0);
       });
       sheet.querySelector('#quickRenta').addEventListener('click', function(){
-        registrarPagoRenta(m, todayISO(), '', function(){ closeSheet(); if(esFestivo(todayISO())) showToast('Renta festiva registrada: '+fmtMoney(TARIFA_FESTIVO)+' (sin depósito).'); });
+        registrarPagoRenta(m, todayISO(), '', closeSheet);
       });
       wireCalendar(sheet, m);
       var aj = sheet.querySelector('#ajusteDep');
@@ -2414,18 +2556,15 @@ table.libro tr.sel td{background:var(--accent-soft);}
         var volver = function(){ openMotoDetail(m.id, true); };
         openSheet(
           '<h2>'+escapeHtml(mm.placa)+' · '+fmtDate(iso)+'</h2>'
-          + (fest ? '<div class="warn-box" style="border-color:#a78bfa;"><b>Día festivo · '+escapeHtml(fest)+'</b>La renta de hoy vale '+fmtMoney(TARIFA_FESTIVO)
-              + (esAdminMoto ? ' y va completa a la cuenta de '+escapeHtml(cuentaDeMoto(mm))+'.' : ': '+fmtMoney(TARIFA_FESTIVO-ADMIN_FESTIVO)+' para RZ y '+fmtMoney(ADMIN_FESTIVO)+' para el administrador.')
-              + ' No se aparta depósito.</div>' : '')
+          + (fest ? '<div class="hint" style="margin-bottom:6px;">Festivo: '+escapeHtml(fest)+' · se maneja como un día normal.</div>' : '')
           + (yaPagado ? '<div class="owner-only-note">Este día ya tiene la renta registrada.</div>' : '<div class="owner-only-note">'+(yaDescanso
               ? 'Este día está marcado como <b>descanso del conductor</b>: no cuenta como día sin pago.'
               : (iso<=hoy ? 'Este día no tiene pago registrado. ¿Qué pasó?' : 'Puedes dejar marcado desde ya un día de descanso.'))+'</div>')
           + '<div style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">'
           + (yaPagado ? '' : yaDescanso
               ? '<button class="btn primary" id="dQuitar">Quitar descanso</button>'
-              : (iso<=hoy ? '<button class="btn primary" id="dPagar">Registrar pago de '+fmtMoney(tarifaDelDia(mm, iso))+(fest?' (festivo)':'')+'</button>' : '')
+              : (iso<=hoy ? '<button class="btn primary" id="dPagar">Registrar pago de '+fmtMoney(tarifaDelDia(mm, iso))+'</button>' : '')
                 + '<button class="btn '+(iso<=hoy?'ghost':'primary')+'" id="dMarcar">Fue día de descanso</button>')
-          + (fest ? '<button class="btn ghost" id="dNoFest">Este día NO es festivo</button>' : '<button class="btn ghost" id="dSiFest">Marcar como día festivo</button>')
           + '<button class="btn ghost" id="dVolver">Volver</button></div>',
           function(sheet){
             sheet.querySelector('#dVolver').addEventListener('click', volver);
@@ -2444,7 +2583,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
             var bp = sheet.querySelector('#dPagar');
             if(bp) bp.addEventListener('click', function(){
               registrarPagoRenta(mm, iso, 'Pago atrasado registrado desde el calendario', function(){
-                showToast('Pago del '+fmtDate(iso)+' registrado'+(fest?(' como festivo ('+fmtMoney(TARIFA_FESTIVO)+', sin depósito)'):'')+'.'); setTimeout(volver, 350);
+                showToast('Pago del '+fmtDate(iso)+' registrado.'); setTimeout(volver, 350);
               });
             });
           }
@@ -2481,6 +2620,8 @@ table.libro tr.sel td{background:var(--accent-soft);}
       + '<div class="field"><label>Tipo</label><select id="tTipo">'+tipoOpts+'</select></div>'
       + '<div class="two-col"><div class="field"><label>Fecha</label><input type="date" id="tFecha" value="'+(existing?existing.fecha:todayISO())+'"></div>'
       + '<div class="field"><label>Costo (COP)</label><input type="text" inputmode="numeric" id="tCosto" placeholder="0" value="'+(existing&&existing.costo?existing.costo:'')+'"></div></div>'
+      + '<div class="two-col"><div class="field"><label>Km de la moto (opcional)</label><input type="text" inputmode="numeric" id="tKm" value="'+(existing&&existing.km?existing.km:'')+'"></div>'
+      + '<div class="field"><label>Próximo a los km (opcional)</label><input type="text" inputmode="numeric" id="tProxKm" value="'+(existing&&existing.proximoKm?existing.proximoKm:'')+'"></div></div>'
       + '<div class="field"><label>Próximo vencimiento (opcional)</label><input type="date" id="tVence" value="'+(existing&&existing.proximoVencimiento?existing.proximoVencimiento:'')+'"></div>'
       + '<div class="field"><label>Notas</label><textarea id="tNotas">'+(existing?escapeHtml(existing.notas||''):'')+'</textarea></div>'
       + renderPhotoField('tFoto', existing?existing.fotoUrl:null)
@@ -2513,6 +2654,8 @@ table.libro tr.sel td{background:var(--accent-soft);}
             fecha: document.getElementById('tFecha').value||todayISO(),
             costo: parseMoney(document.getElementById('tCosto').value),
             proximoVencimiento: document.getElementById('tVence').value||null,
+            km: parseMoney(document.getElementById('tKm').value)||null,
+            proximoKm: parseMoney(document.getElementById('tProxKm').value)||null,
             notas: document.getElementById('tNotas').value||'',
             fotoUrl: photoField.get()||null,
             cuenta: cuentaDeMoto(moto)
@@ -2665,6 +2808,9 @@ table.libro tr.sel td{background:var(--accent-soft);}
     });
     document.querySelectorAll('[data-open-moto]').forEach(function(row){
       row.addEventListener('click', function(){ openMotoDetail(row.getAttribute('data-open-moto')); });
+    });
+    document.querySelectorAll('[data-aceite]').forEach(function(row){
+      row.addEventListener('click', function(){ openAceite(row.getAttribute('data-aceite')); });
     });
     document.querySelectorAll('[data-open-mant]').forEach(function(row){
       row.addEventListener('click', function(){
