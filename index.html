@@ -720,7 +720,9 @@ table.libro tr.sel td{background:var(--accent-soft);}
     var total = docs.reduce(function(a,mv){ return a+Number(mv.monto||0); },0);
     var dias = {};
     docs.forEach(function(mv){ if(mv.categoria==='Depósito reembolsable') dias[mv.fecha]=true; });
-    return { total:total, dias:Object.keys(dias).length, docs:docs };
+    // Los descuentos parciales se guardan como depósito en negativo.
+    var descontado = -docs.reduce(function(a,mv){ return a+Math.min(0, Number(mv.monto||0)); },0);
+    return { total:total, dias:Object.keys(dias).length, docs:docs, descontado:descontado };
   }
   function depositosEnCustodia(cuenta){
     cuenta = cuenta || '';
@@ -2156,6 +2158,8 @@ table.libro tr.sel td{background:var(--accent-soft);}
   }
 
   function openMovForm(existing){
+    // Un descuento de depósito son dos registros unidos: corregir uno solo descuadra.
+    if(existing && existing.descuentoId){ showToast('Este valor salió de un depósito. Para corregirlo, abre la moto, deshaz el descuento y hazlo otra vez.', true); return; }
     var tipo = existing ? existing.tipo : 'gasto';
     // El formulario queda amarrado a UNA cuenta: la del movimiento que se edita,
     // o la que está seleccionada arriba en Finanzas. Solo aparecen motos de esa
@@ -2340,6 +2344,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
       + '<div class="owner-only-note">'+escapeHtml(moto.placa)+' pasa a Disponible. Antes, define cuánto del depósito se le devuelve a '+escapeHtml(arr)+'.</div>'
       + '<div class="stat-list">'
       + statRow('Días pagados en esta renta', dep.dias+' día(s)')
+      + (dep.descontado ? statRow('Ya descontado', fmtMoney(dep.descontado), 'neg') : '')
       + statRowTotal('Depósito acumulado', fmtMoney(dep.total), 'pos')
       + '</div>'
       + '<div class="field"><label for="ldDevuelve">Valor que se devuelve (COP)</label><input id="ldDevuelve" type="text" inputmode="numeric" value="'+dep.total+'"></div>'
@@ -2393,6 +2398,77 @@ table.libro tr.sel td{background:var(--accent-soft);}
     );
   }
 
+  // ---------- DESCUENTO PARCIAL DEL DEPÓSITO ----------
+  // Para cobrar un arreglo sin terminar la renta. Se guardan juntos dos registros
+  // con el mismo descuentoId: un depósito en negativo (baja el acumulado) y un
+  // ingreso "Descuento de depósito" (esa plata pasa a ser del negocio).
+  function descuentosDeposito(motoId){
+    return state.movimientos.filter(function(mv){ return mv.motoId===motoId && mv.tipo==='deposito' && mv.descuentoId; })
+      .sort(function(a,b){ return Number(b.createdAt||0)-Number(a.createdAt||0); });
+  }
+  function openDescontarDeposito(m){
+    var dep = depositoMoto(m.id);
+    if(dep.total<=0){ showToast('Esta moto no tiene depósito para descontar.', true); return; }
+    var normal = Number(m.tarifaDiaria)||0, baja = Math.max(0, normal-DEPOSITO_DIARIO);
+    openSheet(
+      '<h2>Descontar del depósito</h2>'
+      + '<div class="owner-only-note">'+escapeHtml(m.placa)+(m.arrendatarioNombre?(' · '+escapeHtml(m.arrendatarioNombre)):'')+'. La moto sigue rentada.</div>'
+      + '<div class="stat-list">'+statRowTotal('Depósito acumulado', fmtMoney(dep.total), 'pos')+'</div>'
+      + '<div class="field"><label for="ddMonto">Valor que se descuenta (COP)</label><input id="ddMonto" type="text" inputmode="numeric" placeholder="80000"></div>'
+      + '<div class="field"><label for="ddMotivo">¿Por qué se descuenta?</label><input id="ddMotivo" placeholder="Ej. arreglo del freno"></div>'
+      + (isOwnerView ? '<label class="switch-row" style="margin-bottom:12px;"><input type="checkbox" id="ddVolver" checked><span>Volver a la renta normal de '+fmtMoney(normal)+' hasta completar el depósito otra vez</span></label>' : '')
+      + '<div class="hint" id="ddResumen"></div>'
+      + '<div class="field-error" id="ddErr" hidden></div>'
+      + '<div class="owner-only-note" style="margin-top:8px;">Lo descontado entra como ingreso de esta moto. Lo que costó el arreglo se anota aparte, en Mant., como siempre.</div>'
+      + '<div class="sheet-actions" style="margin-top:12px;"><button class="btn ghost" id="cancelSheet">Volver</button><button class="btn primary" id="ddSave">Descontar</button></div>',
+      function(sheet){
+        var inp = sheet.querySelector('#ddMonto'), sw = sheet.querySelector('#ddVolver'), err = sheet.querySelector('#ddErr');
+        // El encargado no cambia el cobro del depósito: queda como lo dejó el dueño.
+        function pausado(){ return sw ? !sw.checked : !!m.depositoPausado; }
+        function upd(){
+          var v = parseMoney(inp.value), res = sheet.querySelector('#ddResumen');
+          err.hidden = true;
+          if(!v){ res.textContent = 'Escribe el valor para ver cómo queda.'; return; }
+          if(v>dep.total){ res.textContent = 'No puedes descontar más de lo acumulado ('+fmtMoney(dep.total)+').'; return; }
+          var queda = dep.total-v;
+          res.textContent = 'El depósito queda en '+fmtMoney(queda)+'. '
+            + (pausado() ? 'La renta queda en '+fmtMoney(baja)+' y el depósito no se vuelve a completar.'
+              : 'La renta queda en '+fmtMoney(baja+Math.min(DEPOSITO_DIARIO, Math.max(0, DEPOSITO_TOPE-queda)))+' hasta completar '+fmtMoney(DEPOSITO_TOPE)+'.');
+        }
+        inp.addEventListener('input', upd); if(sw) sw.addEventListener('change', upd); upd();
+        sheet.querySelector('#cancelSheet').addEventListener('click', function(){ openMotoDetail(m.id, true); });
+        sheet.querySelector('#ddSave').addEventListener('click', function(){
+          var v = parseMoney(inp.value), motivo = sheet.querySelector('#ddMotivo').value.trim();
+          var actual = depositoMoto(m.id).total; // por si cambió mientras la hoja estaba abierta
+          function falla(t){ err.textContent = t; err.hidden = false; }
+          if(!v){ falla('Escribe el valor que se descuenta.'); return; }
+          if(v>actual){ falla('El descuento no puede ser mayor que '+fmtMoney(actual)+'.'); return; }
+          if(!motivo){ falla('Escribe el motivo, para que quede anotado.'); return; }
+          var btn = sheet.querySelector('#ddSave'); btn.disabled = true;
+          var batch = db.batch(), col = db.collection(negocioPath('movimientos'));
+          var refDep = col.doc(), refIng = col.doc();
+          var base = { motoId:m.id, motoPlaca:m.placa, fecha:todayISO(), createdAt:Date.now(), cuenta:cuentaDeMoto(m),
+            categoria:'Descuento de depósito', descuentoId:refDep.id, registradoPor:rolActual(),
+            nota: motivo+(m.arrendatarioNombre?(' · '+m.arrendatarioNombre):'') };
+          batch.set(refDep, Object.assign({}, base, { tipo:'deposito', monto:-v }));
+          batch.set(refIng, Object.assign({}, base, { tipo:'ingreso', monto:v, fotoUrl:null }));
+          if(sw && pausado()!==!!m.depositoPausado) batch.update(db.doc(negocioPath('motos')+'/'+m.id), { depositoPausado: pausado() });
+          batch.commit().then(function(){
+            showToast('Se descontaron '+fmtMoney(v)+' del depósito de '+m.placa+'.');
+            setTimeout(function(){ openMotoDetail(m.id, true); }, 350);
+          }).catch(function(e){ btn.disabled = false; showSaveError(e); });
+        });
+      }
+    );
+  }
+  function deshacerDescuento(m, d){
+    askConfirm('Deshacer descuento', 'Los <b>'+fmtMoney(-d.monto)+'</b> ('+escapeHtml(d.nota||'')+') vuelven al depósito de '+escapeHtml(m.placa)+' y se borra el ingreso.', 'Deshacer', function(){
+      var items = state.movimientos.filter(function(mv){ return mv.descuentoId===d.descuentoId; }).map(function(mv){ return {col:'movimientos', id:mv.id, data:mv}; });
+      borrarConPapelera(items, escapeHtml(m.placa)+' Descuento de depósito '+fmtMoney(-d.monto)+' del '+fmtDate(d.fecha))
+        .then(function(){ setTimeout(function(){ openMotoDetail(m.id, true); }, 350); }).catch(showSaveError);
+    }, function(){ openMotoDetail(m.id, true); });
+  }
+
   // Para rentas que empezaron antes de existir el depósito: pasa al depósito
   // los $5.000 de esos días. Como esos días ya se contaron como ingreso, se
   // registra un gasto "Traslado a depósito" por el mismo valor para no inflar el saldo.
@@ -2427,7 +2503,7 @@ table.libro tr.sel td{background:var(--accent-soft);}
     var depTop = depositoMoto(m.id);
     html += '<div class="big-saldo"><div class="label">Depósito acumulado de esta moto</div>'
       + '<div class="value">'+fmtMoney(depTop.total)+'</div>'
-      + '<div class="line"><span>'+depTop.dias+' día(s) pagado(s) × '+fmtMoney(DEPOSITO_DIARIO)+'</span>'+(m.arrendatarioNombre?('<span>Arrendatario: <b>'+escapeHtml(m.arrendatarioNombre)+'</b></span>'):'')+'</div>';
+      + '<div class="line"><span>'+depTop.dias+' día(s) pagado(s) × '+fmtMoney(DEPOSITO_DIARIO)+(depTop.descontado?(' − '+fmtMoney(depTop.descontado)+' descontados'):'')+'</span>'+(m.arrendatarioNombre?('<span>Arrendatario: <b>'+escapeHtml(m.arrendatarioNombre)+'</b></span>'):'')+'</div>';
     var pct = Math.min(100, Math.round(depTop.total*100/DEPOSITO_TOPE));
     var completo = depTop.total >= DEPOSITO_TOPE;
     var tarifaHoy = tarifaDelDia(m, todayISO());
@@ -2437,7 +2513,8 @@ table.libro tr.sel td{background:var(--accent-soft);}
         : m.depositoPausado ? '<b>Cobro de depósito pausado.</b> La renta ahora es <b>'+fmtMoney(tarifaHoy)+'</b>.'
         : 'Faltan <b>'+fmtMoney(DEPOSITO_TOPE-depTop.total)+'</b> para completar '+fmtMoney(DEPOSITO_TOPE)+' (unos '+Math.ceil((DEPOSITO_TOPE-depTop.total)/DEPOSITO_DIARIO)+(Math.ceil((DEPOSITO_TOPE-depTop.total)/DEPOSITO_DIARIO)===1?' día)':' días)')+'. Al completarlo la renta baja sola a '+fmtMoney(Math.max(0,(Number(m.tarifaDiaria)||0)-DEPOSITO_DIARIO))+'.')
       + '</div>'
-      + (isOwnerView && !completo ? '<label class="switch-row"><input type="checkbox" id="swDeposito"'+(m.depositoPausado?'':' checked')+'><span>Cobrar depósito diario de '+fmtMoney(DEPOSITO_DIARIO)+'</span></label>' : '');
+      + (isOwnerView && !completo ? '<label class="switch-row"><input type="checkbox" id="swDeposito"'+(m.depositoPausado?'':' checked')+'><span>Cobrar depósito diario de '+fmtMoney(DEPOSITO_DIARIO)+'</span></label>' : '')
+      + (depTop.total>0 ? '<div class="sheet-actions" style="margin-top:10px;"><button class="btn ghost" id="descDep">Descontar del depósito</button></div>' : '');
     var cuentaM = cuentaDeMoto(m);
     var mesM = libroItems(cuentaM, 'mes', m.id);
     var nomM = state.movimientos.filter(function(mv){ return mv.tipo==='nomina' && mv.motoId===m.id && monthKey(mv.fecha||'')===state.viewMonth; })
@@ -2466,6 +2543,15 @@ table.libro tr.sel td{background:var(--accent-soft);}
     html += '<div class="owner-only-note">El valor acumulado está arriba. Se devuelve al terminar la renta. Cuando pases la moto a "Disponible", la app te pide cuánto devolver y el acumulado vuelve a $0.</div>';
     if(sinDep.length){
       html += '<div class="warn-box"><b>'+sinDep.length+' día(s) de esta renta no tienen depósito</b>Se registraron antes de este cambio. <button class="pill muted" id="ajusteDep" style="cursor:pointer;border:none;margin-top:6px;">Pasar '+fmtMoney(sinDep.length*DEPOSITO_DIARIO)+' al depósito</button></div>';
+    }
+    var descs = descuentosDeposito(motoId), corteM = Number(m.depositoCorte||0);
+    if(descs.length){
+      html += '<div class="list" style="margin-bottom:10px;">' + descs.slice(0,10).map(function(d){
+        return '<div class="row-card"><div class="main"><div class="title">Descuento '+fmtDate(d.fecha)+'</div>'
+          + '<div class="meta">'+escapeHtml(d.nota||'')+(d.registradoPor?(' · '+escapeHtml(d.registradoPor)):'')+'</div></div>'
+          + '<div class="amount neg">-'+fmtMoney(-d.monto)+'</div>'
+          + (isOwnerView && Number(d.createdAt||0)>corteM ? '<button class="pill muted" data-undo-desc="'+d.id+'" style="cursor:pointer;border:none;">Deshacer</button>' : '')+'</div>';
+      }).join('') + '</div>';
     }
     if(liqs.length){
       html += '<div class="list" style="margin-bottom:10px;">' + liqs.slice(0,5).map(function(l){
@@ -2527,6 +2613,11 @@ table.libro tr.sel td{background:var(--accent-soft);}
         registrarPagoRenta(m, todayISO(), '', closeSheet);
       });
       wireCalendar(sheet, m);
+      var dd = sheet.querySelector('#descDep');
+      if(dd) dd.addEventListener('click', function(){ openDescontarDeposito(m); });
+      sheet.querySelectorAll('[data-undo-desc]').forEach(function(b){
+        b.addEventListener('click', function(){ var d = state.movimientos.find(function(x){ return x.id===b.getAttribute('data-undo-desc'); }); if(d) deshacerDescuento(m, d); });
+      });
       var aj = sheet.querySelector('#ajusteDep');
       if(aj) aj.addEventListener('click', function(){ openAjusteDeposito(m); });
     });
@@ -2754,13 +2845,13 @@ table.libro tr.sel td{background:var(--accent-soft);}
         // Si es una renta, también se borra su parte de nómina (se crearon juntas).
         // Antes quedaba "huérfana" y la nómina acumulada mostraba de más.
         var parejas = (mov.tipo==='ingreso' && mov.categoria==='Renta') ? state.movimientos.filter(function(m){
-          if(m.tipo!=='nomina' && m.tipo!=='deposito') return false;
+          if(m.descuentoId || (m.tipo!=='nomina' && m.tipo!=='deposito')) return false;
           if(mov.rentaId) return m.rentaId===mov.rentaId;
           return m.motoId===mov.motoId && m.fecha===mov.fecha && m.createdAt===mov.createdAt;
-        }) : [];
+        }) : mov.descuentoId ? state.movimientos.filter(function(m){ return m.id!==mov.id && m.descuentoId===mov.descuentoId; }) : [];
         var extraTxt = parejas.map(function(pm){ return fmtMoney(pm.monto)+' de '+(pm.tipo==='nomina'?'nómina':'depósito'); }).join(' y ');
         askConfirm('Eliminar movimiento',
-          escapeHtml(mov.categoria||'Movimiento')+' de <b>'+fmtMoney(mov.monto)+'</b> del '+fmtDate(mov.fecha)+'.'+(parejas.length?(' También se borran los '+extraTxt+' de esa renta.'):''),
+          escapeHtml(mov.categoria||'Movimiento')+' de <b>'+fmtMoney(mov.monto)+'</b> del '+fmtDate(mov.fecha)+'.'+(mov.descuentoId ? ' Ese valor vuelve al depósito de la moto.' : parejas.length?(' También se borran los '+extraTxt+' de esa renta.'):''),
           'Eliminar', function(){
             var items = [{col:'movimientos', id:id, data:mov}].concat(parejas.map(function(pm){ return {col:'movimientos', id:pm.id, data:pm}; }));
             borrarConPapelera(items, escapeHtml(mov.motoPlaca||'')+' '+escapeHtml(mov.categoria||'')+' '+fmtMoney(mov.monto)+' del '+fmtDate(mov.fecha)).catch(showSaveError);
